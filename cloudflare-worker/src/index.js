@@ -57,13 +57,15 @@ async function verifyToken(token, secret) {
 }
 
 async function getPaddleTransaction(transactionId, env) {
-  if (!/^txn_[a-z0-9]{26}$/.test(transactionId || "")) return null;
+  if (!/^txn_[a-z0-9]{26}$/.test(transactionId || "")) return { error: "invalid_id" };
   const base = env.PADDLE_ENV === "sandbox" ? "https://sandbox-api.paddle.com" : "https://api.paddle.com";
   const response = await fetch(`${base}/transactions/${transactionId}`, {
     headers: { Authorization: `Bearer ${env.PADDLE_API_KEY}`, Accept: "application/json" },
   });
-  if (!response.ok) return null;
-  return (await response.json()).data || null;
+  if ([404, 409, 429, 500, 502, 503, 504].includes(response.status)) return { pending: true };
+  if (!response.ok) return { error: "paddle_api" };
+  const transaction = (await response.json()).data || null;
+  return transaction ? { transaction } : { pending: true };
 }
 
 async function createDownloadLink(request, env, { requireEmail = true } = {}) {
@@ -78,10 +80,13 @@ async function createDownloadLink(request, env, { requireEmail = true } = {}) {
   const email = String(body.email || "").trim().toLowerCase();
   if (requireEmail && (!email || email.length > 254 || !email.includes("@"))) return json({ error: "Enter the purchase email." }, 400, cors);
 
-  const transaction = await getPaddleTransaction(transactionId, env);
-  if (!transaction || transaction.status !== "completed" || !transaction.customer_id) {
-    return json({ error: "We could not verify a completed purchase. Check the transaction ID and try again." }, 403, cors);
-  }
+  const lookup = await getPaddleTransaction(transactionId, env);
+  if (lookup.error === "invalid_id") return json({ error: "The transaction ID format looks incorrect. Check the ID on your Paddle receipt." }, 400, cors);
+  if (lookup.error === "paddle_api") return json({ error: "Paddle could not verify the transaction right now. Try Restore your purchase in a moment." }, 502, cors);
+  if (lookup.pending) return json({ error: "Paddle is still processing this payment. Checking again…", pending: true }, 409, cors);
+  const transaction = lookup.transaction;
+  if (transaction.status !== "completed") return json({ error: "Payment is still processing. We'll check again in a moment.", pending: true }, 409, cors);
+  if (!transaction.customer_id) return json({ error: "We could not verify the purchaser. Please use Restore your purchase." }, 403, cors);
 
   const items = transaction.details?.line_items || transaction.items || [];
   const matched = items.map((item) => item.price_id || item.price?.id).map((id) => ALLOWED_PRICE_ASSETS[id]).find(Boolean);
@@ -105,7 +110,7 @@ async function createDownloadLink(request, env, { requireEmail = true } = {}) {
 }
 
 function recoveryPage() {
-  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Get your ringtone</title><style>body{font:16px system-ui;background:#10130f;color:#f7f3ed;max-width:520px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;border-radius:10px;border:1px solid #45483e}input{background:#171a16;color:white}button{background:#d7f278;font-weight:700;cursor:pointer}a{color:#d7f278}#result{margin-top:18px}</style><h1>Download your ringtone</h1><p>Enter the Paddle transaction ID from your receipt. We'll verify that it is a completed Sandbox purchase for a downloadable ringtone and create a fresh 24-hour download link.</p><form id="form"><label>Transaction ID<input name="transactionId" required placeholder="txn_..."></label><button>Get download link</button></form><p id="result" role="status"></p><script>document.querySelector('#form').addEventListener('submit',async e=>{e.preventDefault();const result=document.querySelector('#result');result.textContent='Checking the purchase…';const form=new FormData(e.currentTarget);try{const response=await fetch('/api/checkout-download-link',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({transactionId:form.get('transactionId')})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Could not verify purchase');result.innerHTML='';const link=document.createElement('a');link.href=data.downloadUrl;link.textContent='Download '+data.title;link.setAttribute('download','');result.append(link)}catch(error){result.textContent=error.message}})</script></html>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Get your ringtone</title><style>body{font:16px system-ui;background:#10130f;color:#f7f3ed;max-width:520px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;border-radius:10px;border:1px solid #45483e}input{background:#171a16;color:white}button{background:#d7f278;font-weight:700;cursor:pointer}a{color:#d7f278}#result{margin-top:18px}</style><h1>Download your ringtone</h1><p>Enter the Paddle transaction ID from your receipt. We'll verify that it is a completed Sandbox purchase for a downloadable ringtone and create a fresh 24-hour download link.</p><form id="form"><label>Transaction ID<input name="transactionId" required placeholder="txn_..."></label><button>Get download link</button></form><p id="result" role="status"></p><script>const txn=new URLSearchParams(location.search).get('transaction');if(txn)document.querySelector('[name="transactionId"]').value=txn;document.querySelector('#form').addEventListener('submit',async e=>{e.preventDefault();const result=document.querySelector('#result');result.textContent='Checking the purchase…';const form=new FormData(e.currentTarget);try{const response=await fetch('/api/checkout-download-link',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({transactionId:form.get('transactionId')})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Could not verify purchase');result.innerHTML='';const link=document.createElement('a');link.href=data.downloadUrl;link.textContent='Download '+data.title;link.setAttribute('download','');result.append(link)}catch(error){result.textContent=error.message}})</script></html>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
 export default {

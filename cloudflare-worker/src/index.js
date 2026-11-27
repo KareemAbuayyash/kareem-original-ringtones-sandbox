@@ -70,7 +70,7 @@ async function createDownloadLink(request, env) {
   const cors = corsHeaders(request);
   if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, cors);
   const origin = request.headers.get("Origin") || "";
-  if (origin && !ALLOWED_ORIGINS.has(origin)) return json({ error: "Origin not allowed" }, 403, cors);
+  if (origin && !ALLOWED_ORIGINS.has(origin) && origin !== new URL(request.url).origin) return json({ error: "Origin not allowed" }, 403, cors);
 
   let body;
   try { body = await request.json(); } catch { return json({ error: "Invalid request" }, 400, cors); }

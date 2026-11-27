@@ -4,3 +4,5 @@
 /Jazz5/[0-9]*/
 /Latin3/[0-9]*/
 /Turkish/[0-9]*/
+/cloudflare-worker/public/assets/*.mp3
+/cloudflare-worker/.wrangler/

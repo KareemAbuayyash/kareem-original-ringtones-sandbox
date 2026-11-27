@@ -64,7 +64,7 @@ async function createCheckout(request, env) {
           product: {
             name: `${track.title} — ${track.collection} ringtone`,
             description: "One-time purchase of an original ringtone download.",
-            tax_category: "digital-goods",
+            tax_category: env.PADDLE_ENV === "sandbox" ? "standard" : "digital-goods",
           },
         },
       }],

@@ -66,7 +66,7 @@ async function getPaddleTransaction(transactionId, env) {
   return (await response.json()).data || null;
 }
 
-async function createDownloadLink(request, env) {
+async function createDownloadLink(request, env, { requireEmail = true } = {}) {
   const cors = corsHeaders(request);
   if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, cors);
   const origin = request.headers.get("Origin") || "";
@@ -76,7 +76,7 @@ async function createDownloadLink(request, env) {
   try { body = await request.json(); } catch { return json({ error: "Invalid request" }, 400, cors); }
   const transactionId = String(body.transactionId || "").trim();
   const email = String(body.email || "").trim().toLowerCase();
-  if (!email || email.length > 254 || !email.includes("@")) return json({ error: "Enter the purchase email." }, 400, cors);
+  if (requireEmail && (!email || email.length > 254 || !email.includes("@"))) return json({ error: "Enter the purchase email." }, 400, cors);
 
   const transaction = await getPaddleTransaction(transactionId, env);
   if (!transaction || transaction.status !== "completed" || !transaction.customer_id) {
@@ -88,12 +88,14 @@ async function createDownloadLink(request, env) {
   if (!matched) return json({ error: "This purchase does not include an available download." }, 403, cors);
 
   const base = env.PADDLE_ENV === "sandbox" ? "https://sandbox-api.paddle.com" : "https://api.paddle.com";
-  const customerResponse = await fetch(`${base}/customers/${transaction.customer_id}`, {
-    headers: { Authorization: `Bearer ${env.PADDLE_API_KEY}`, Accept: "application/json" },
-  });
-  if (!customerResponse.ok) return json({ error: "Could not verify the purchaser. Try again later." }, 502, cors);
-  const customer = (await customerResponse.json()).data;
-  if (!customer?.email || customer.email.toLowerCase() !== email) return json({ error: "Use the email address entered at checkout." }, 403, cors);
+  if (requireEmail) {
+    const customerResponse = await fetch(`${base}/customers/${transaction.customer_id}`, {
+      headers: { Authorization: `Bearer ${env.PADDLE_API_KEY}`, Accept: "application/json" },
+    });
+    if (!customerResponse.ok) return json({ error: "Could not verify the purchaser. Try again later." }, 502, cors);
+    const customer = (await customerResponse.json()).data;
+    if (!customer?.email || customer.email.toLowerCase() !== email) return json({ error: "Use the email address entered at checkout." }, 403, cors);
+  }
 
   const expires = Math.floor(Date.now() / 1000) + 24 * 60 * 60;
   const token = await signToken({ path: matched.path, filename: matched.filename, exp: expires }, env.DOWNLOAD_TOKEN_SECRET);
@@ -103,14 +105,15 @@ async function createDownloadLink(request, env) {
 }
 
 function recoveryPage() {
-  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Get your ringtone</title><style>body{font:16px system-ui;background:#10130f;color:#f7f3ed;max-width:520px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;border-radius:10px;border:1px solid #45483e}input{background:#171a16;color:white}button{background:#d7f278;font-weight:700;cursor:pointer}a{color:#d7f278}#result{margin-top:18px}</style><h1>Download your ringtone</h1><p>Enter the Paddle transaction ID from your receipt and the same email used at checkout. We'll verify the Sandbox purchase and create a fresh 24-hour download link.</p><form id="form"><label>Transaction ID<input name="transactionId" required placeholder="txn_..."></label><label>Purchase email<input name="email" type="email" required></label><button>Get download link</button></form><p id="result" role="status"></p><script>document.querySelector('#form').addEventListener('submit',async e=>{e.preventDefault();const result=document.querySelector('#result');result.textContent='Checking the purchase…';const form=new FormData(e.currentTarget);try{const response=await fetch('/api/download-link',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({transactionId:form.get('transactionId'),email:form.get('email')})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Could not verify purchase');result.innerHTML='';const link=document.createElement('a');link.href=data.downloadUrl;link.textContent='Download '+data.title;link.setAttribute('download','');result.append(link)}catch(error){result.textContent=error.message}})</script></html>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Get your ringtone</title><style>body{font:16px system-ui;background:#10130f;color:#f7f3ed;max-width:520px;margin:12vh auto;padding:24px}input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;border-radius:10px;border:1px solid #45483e}input{background:#171a16;color:white}button{background:#d7f278;font-weight:700;cursor:pointer}a{color:#d7f278}#result{margin-top:18px}</style><h1>Download your ringtone</h1><p>Enter the Paddle transaction ID from your receipt. We'll verify that it is a completed Sandbox purchase for a downloadable ringtone and create a fresh 24-hour download link.</p><form id="form"><label>Transaction ID<input name="transactionId" required placeholder="txn_..."></label><button>Get download link</button></form><p id="result" role="status"></p><script>document.querySelector('#form').addEventListener('submit',async e=>{e.preventDefault();const result=document.querySelector('#result');result.textContent='Checking the purchase…';const form=new FormData(e.currentTarget);try{const response=await fetch('/api/checkout-download-link',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({transactionId:form.get('transactionId')})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Could not verify purchase');result.innerHTML='';const link=document.createElement('a');link.href=data.downloadUrl;link.textContent='Download '+data.title;link.setAttribute('download','');result.append(link)}catch(error){result.textContent=error.message}})</script></html>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (request.method === "OPTIONS" && url.pathname === "/api/download-link") return new Response(null, { status: 204, headers: corsHeaders(request) });
+    if (request.method === "OPTIONS" && ["/api/download-link", "/api/checkout-download-link"].includes(url.pathname)) return new Response(null, { status: 204, headers: corsHeaders(request) });
     if (url.pathname === "/api/download-link") return createDownloadLink(request, env);
+    if (url.pathname === "/api/checkout-download-link") return createDownloadLink(request, env, { requireEmail: false });
     if (url.pathname === "/restore" && request.method === "GET") return recoveryPage();
     if (url.pathname === "/download" && request.method === "GET") {
       try {

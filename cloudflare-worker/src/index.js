@@ -1,8 +1,10 @@
+import { TRACKS } from "./catalog.js";
+
 const ALLOWED_PRICE_ASSETS = {
   // Sandbox pilot: French Pop track 01.
   pri_01m8fa1wx7t7320x6mjbdfbbnm: {
-    path: "/assets/french-pop-01.mp3",
-    filename: "French-Pop-01.mp3",
+    path: "/private-media/french-pop/1.mp3",
+    filename: "french-pop-1.mp3",
     title: "Le matin pose un ruban d’or",
   },
 };
@@ -25,6 +27,56 @@ function corsHeaders(request) {
   const headers = { "Vary": "Origin", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type" };
   if (ALLOWED_ORIGINS.has(origin)) headers["Access-Control-Allow-Origin"] = origin;
   return headers;
+}
+
+async function createCheckout(request, env) {
+  const cors = corsHeaders(request);
+  if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, cors);
+  const origin = request.headers.get("Origin") || "";
+  if (origin && !ALLOWED_ORIGINS.has(origin) && origin !== new URL(request.url).origin) return json({ error: "Origin not allowed" }, 403, cors);
+
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "Invalid request" }, 400, cors); }
+  const trackKey = String(body.trackKey || "");
+  const track = TRACKS[trackKey];
+  if (!track) return json({ error: "Choose a valid ringtone." }, 400, cors);
+
+  const amount = String(body.amount || "").trim();
+  if (!/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(amount)) return json({ error: "Enter a price with up to two decimal places." }, 400, cors);
+  const [whole, fraction = ""] = amount.split(".");
+  const cents = Number(whole) * 100 + Number((fraction + "00").slice(0, 2));
+  if (!Number.isSafeInteger(cents) || cents < 70 || cents > 100000) return json({ error: "Choose a price from $0.70 to $1,000.00 USD." }, 400, cors);
+
+  const base = env.PADDLE_ENV === "sandbox" ? "https://sandbox-api.paddle.com" : "https://api.paddle.com";
+  const paddleResponse = await fetch(`${base}/transactions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.PADDLE_API_KEY}`, Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      items: [{
+        quantity: 1,
+        price: {
+          description: `One-time ringtone download: ${track.collection} ${track.id}`,
+          name: "Ringtone download",
+          billing_cycle: null,
+          trial_period: null,
+          tax_mode: "account_setting",
+          unit_price: { amount: String(cents), currency_code: "USD" },
+          product: {
+            name: `${track.title} — ${track.collection} ringtone`,
+            description: "One-time purchase of an original ringtone download.",
+            tax_category: "digital-goods",
+          },
+        },
+      }],
+      custom_data: { track_key: trackKey },
+    }),
+  });
+  const result = await paddleResponse.json().catch(() => ({}));
+  if (!paddleResponse.ok || !result.data?.id) {
+    console.error("Paddle transaction creation failed", paddleResponse.status, result.error?.code || result.error?.type || "unknown", result.error?.detail || "");
+    return json({ error: "Paddle could not prepare checkout. Please try again shortly." }, 502, cors);
+  }
+  return json({ transactionId: result.data.id }, 200, cors);
 }
 
 function base64url(bytes) {
@@ -89,7 +141,8 @@ async function createDownloadLink(request, env, { requireEmail = true } = {}) {
   if (!transaction.customer_id) return json({ error: "We could not verify the purchaser. Please use Restore your purchase." }, 403, cors);
 
   const items = transaction.details?.line_items || transaction.items || [];
-  const matched = items.map((item) => item.price_id || item.price?.id).map((id) => ALLOWED_PRICE_ASSETS[id]).find(Boolean);
+  const matched = TRACKS[transaction.custom_data?.track_key]
+    || items.map((item) => item.price_id || item.price?.id).map((id) => ALLOWED_PRICE_ASSETS[id]).find(Boolean);
   if (!matched) return json({ error: "This purchase does not include an available download." }, 403, cors);
 
   const base = env.PADDLE_ENV === "sandbox" ? "https://sandbox-api.paddle.com" : "https://api.paddle.com";
@@ -116,15 +169,33 @@ function recoveryPage() {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (request.method === "OPTIONS" && ["/api/download-link", "/api/checkout-download-link"].includes(url.pathname)) return new Response(null, { status: 204, headers: corsHeaders(request) });
+    if (request.method === "OPTIONS" && ["/api/create-checkout", "/api/download-link", "/api/checkout-download-link"].includes(url.pathname)) return new Response(null, { status: 204, headers: corsHeaders(request) });
+    if (url.pathname === "/api/create-checkout") return createCheckout(request, env);
     if (url.pathname === "/api/download-link") return createDownloadLink(request, env);
     if (url.pathname === "/api/checkout-download-link") return createDownloadLink(request, env, { requireEmail: false });
     if (url.pathname === "/restore" && request.method === "GET") return recoveryPage();
+    if (url.pathname === "/listen" && request.method === "GET") {
+      const trackKey = url.searchParams.get("track") || "";
+      const track = TRACKS[trackKey];
+      if (!track) return new Response("Track not found", { status: 404 });
+      const assetUrl = new URL(track.path, "https://assets.local");
+      const headers = new Headers();
+      const range = request.headers.get("Range");
+      if (range) headers.set("Range", range);
+      const asset = await env.ASSETS.fetch(new Request(assetUrl, { headers }));
+      if (!asset.ok && asset.status !== 206) return new Response("Audio is temporarily unavailable.", { status: 404 });
+      const responseHeaders = new Headers(asset.headers);
+      responseHeaders.set("Content-Type", "audio/mpeg");
+      responseHeaders.set("Content-Disposition", "inline");
+      responseHeaders.set("Cache-Control", "public, max-age=3600");
+      responseHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(asset.body, { status: asset.status, headers: responseHeaders });
+    }
     if (url.pathname === "/download" && request.method === "GET") {
       try {
         const token = url.searchParams.get("token") || "";
         const payload = await verifyToken(token, env.DOWNLOAD_TOKEN_SECRET);
-        if (!payload || !Object.values(ALLOWED_PRICE_ASSETS).some((item) => item.path === payload.path && item.filename === payload.filename)) {
+        if (!payload || ![...Object.values(ALLOWED_PRICE_ASSETS), ...Object.values(TRACKS)].some((item) => item.path === payload.path && item.filename === payload.filename)) {
           return new Response("This download link is invalid or has expired. Visit /restore to create a new one.", { status: 403 });
         }
         const assetUrl = new URL(payload.path, "https://assets.local");
@@ -139,7 +210,7 @@ export default {
         return new Response("This download link is invalid or has expired.", { status: 403 });
       }
     }
-    if (url.pathname.startsWith("/assets/")) return new Response("Not found", { status: 404 });
+    if (url.pathname.startsWith("/private-media/") || url.pathname.startsWith("/assets/")) return new Response("Not found", { status: 404 });
     if (url.pathname === "/" || url.pathname === "/index.html") return env.ASSETS.fetch(new Request(new URL("/index.html", request.url)));
     return new Response("Not found", { status: 404 });
   },

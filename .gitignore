@@ -5,4 +5,7 @@
 /Latin3/[0-9]*/
 /Turkish/[0-9]*/
 /cloudflare-worker/public/assets/*.mp3
+/cloudflare-worker/public/private-media/
+/cloudflare-worker/.preview-staging/
 /cloudflare-worker/.wrangler/
+/site-media/*/*.mp3
